@@ -15,6 +15,8 @@ Stop runaway autopilot loops from burning your token budget. **squad-budget-toke
 - Set a max number of **input**, **output**, and **cached** tokens per session — no signup, no API keys, entirely local.
 - See live per-agent token consumption (Coordinator + every subagent dispatched via the `task` tool).
 - Three independent budgets (input / output / cached). When **any** of them is hit, autopilot aborts and further tool calls are denied.
+- **Estimated cost tracking** — per-event USD cost computed from the model reported by each usage event, using [GitHub Copilot's published per-token rates](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing). Covers all current OpenAI, Anthropic, Google, and GitHub fine-tuned models. Anthropic cache-write tokens are priced separately (they cost significantly more than cache reads). Tokens from unrecognised models are flagged `—?` rather than silently shown as `$0.00`.
+- **Per-agent-model breakdown** — the per-agent table shows one row per agent × model pair, so you can see exactly which model each agent used and what it cost, including mixed-model agents.
 - Local-inference tokens (on-device models on `127.0.0.1`, e.g. Foundry Local) are tracked separately and labeled `LOCAL/FREE` — they **don't** count against the premium budgets.
 
 ## Dashboard sketch
@@ -103,9 +105,11 @@ Or manually:
 
 ## How it works
 
-The extension hooks into the Copilot SDK `joinSession()` API to intercept every model-usage event. It sums **input**, **output**, and **cached** tokens reported by `*.usage` SDK events (handling both OpenAI-style `prompt_tokens` / `completion_tokens` and Anthropic-style `input_tokens` / `output_tokens` / `cache_read_input_tokens` field shapes). A tiny HTTP server spawns on `127.0.0.1:51954` with Server-Sent Events (SSE) to push live per-agent consumption updates to the browser.
+The extension hooks into the Copilot SDK `joinSession()` API to intercept every model-usage event. It sums **input**, **output**, and **cached** tokens reported by `*.usage` SDK events (handling both OpenAI-style `prompt_tokens` / `completion_tokens` and Anthropic-style `input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` field shapes). A tiny HTTP server spawns on `127.0.0.1:51954` with Server-Sent Events (SSE) to push live per-agent consumption updates to the browser.
 
 Per-agent breakdown comes from parsing the `task` tool's `squad_member_id` metadata, so you see the Coordinator turns separately from each subagent dispatched. Local-inference tokens (calls to on-device endpoints on `127.0.0.1`, e.g. Foundry Local) are counted into a `LOCAL/FREE` channel that doesn't consume budget.
+
+Each usage event also carries a `model` field that the extension extracts alongside the token counts. The model ID is matched against a built-in pricing table (sourced from the GitHub Copilot billing docs) to compute a per-event USD cost. Costs accumulate per agent × model pair, so the dashboard table shows one row per unique combination. Anthropic `cache_creation_input_tokens` (cache writes) are priced at the higher write rate rather than the read rate, as the two differ significantly. Models not found in the pricing table are shown with a `—?` indicator.
 
 When any of the three budgets is exhausted, the extension calls `session.abort()` **and** blocks further tool calls — the abort kills autopilot loops; denying tool calls alone wasn't enough to stop them.
 

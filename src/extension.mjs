@@ -39,6 +39,7 @@ const state = {
     totalInput: 0,
     totalOutput: 0,
     totalCached: 0,
+    totalCost: 0,        // USD — sum of per-event computed costs (null if no priced events yet)
 
     // Per-agent: { name: { input, output, cached, role, samples } }
     perAgent: {},
@@ -80,6 +81,84 @@ const seenUsageKeys = new Set();
 // event types that happen to also carry an `output_tokens` field — they
 // re-include the same numbers and would double-count.
 let usagePathSeen = false;
+
+// ---------------------------------------------------------------------------
+// Model pricing table (GitHub Copilot · per 1M tokens · USD)
+// Source: https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
+// Ordered most-specific → least-specific so the first match wins.
+// cacheWrite is listed separately for Anthropic models (read << write cost).
+// ---------------------------------------------------------------------------
+const MODEL_PRICING_TABLE = [
+    // OpenAI
+    [/gpt-5\.5/i,              { input: 5.00,  output: 30.00, cached: 0.50,  cacheWrite: 0.50  }],
+    [/gpt-5\.4[-._]mini/i,     { input: 0.75,  output:  4.50, cached: 0.075, cacheWrite: 0.075 }],
+    [/gpt-5\.4[-._]nano/i,     { input: 0.20,  output:  1.25, cached: 0.02,  cacheWrite: 0.02  }],
+    [/gpt-5\.4/i,              { input: 2.50,  output: 15.00, cached: 0.25,  cacheWrite: 0.25  }],
+    [/gpt-5\.3[-._]codex/i,    { input: 1.75,  output: 14.00, cached: 0.175, cacheWrite: 0.175 }],
+    [/gpt-5\.2[-._]codex/i,    { input: 1.75,  output: 14.00, cached: 0.175, cacheWrite: 0.175 }],
+    [/gpt-5\.2/i,              { input: 1.75,  output: 14.00, cached: 0.175, cacheWrite: 0.175 }],
+    [/gpt-5[-._]mini/i,        { input: 0.25,  output:  2.00, cached: 0.025, cacheWrite: 0.025 }],
+    [/gpt-4\.1/i,              { input: 2.00,  output:  8.00, cached: 0.50,  cacheWrite: 0.50  }],
+    // Anthropic — haiku before sonnet/opus so the family suffix cannot mis-match.
+    [/claude[-._]haiku[-._]4/i,  { input: 1.00, output:  5.00, cached: 0.10, cacheWrite: 1.25 }],
+    [/claude[-._]opus[-._]4/i,   { input: 5.00, output: 25.00, cached: 0.50, cacheWrite: 6.25 }],
+    [/claude[-._]sonnet[-._]4/i, { input: 3.00, output: 15.00, cached: 0.30, cacheWrite: 3.75 }],
+    // Google — longer names before shorter family matches.
+    [/gemini[-._]3\.5[-._]flash/i, { input: 1.50, output:  9.00, cached: 0.15,  cacheWrite: 0.15  }],
+    [/gemini[-._]3\.1[-._]pro/i,   { input: 2.00, output: 12.00, cached: 0.20,  cacheWrite: 0.20  }],
+    [/gemini[-._]3[-._]flash/i,    { input: 0.50, output:  3.00, cached: 0.05,  cacheWrite: 0.05  }],
+    [/gemini[-._]2\.5[-._]pro/i,   { input: 1.25, output: 10.00, cached: 0.125, cacheWrite: 0.125 }],
+    // GitHub fine-tuned.
+    [/raptor[-._]mini/i,           { input: 0.25, output:  2.00, cached: 0.025, cacheWrite: 0.025 }],
+];
+
+function lookupPricing(model) {
+    if (!model || typeof model !== "string") return null;
+    for (const [re, pricing] of MODEL_PRICING_TABLE) {
+        if (re.test(model)) return pricing;
+    }
+    return null;
+}
+
+// Compute cost in USD given a model name and raw token counts.
+// cacheRead and cacheWrite are priced separately — Anthropic charges more for
+// writes. For providers without a distinct write rate the same rate is used.
+function computeCost(model, input, output, cacheRead, cacheWrite) {
+    const p = lookupPricing(model);
+    if (!p) return null;
+    const M = 1_000_000;
+    const inputCost      = (input      / M) * p.input;
+    const outputCost     = (output     / M) * p.output;
+    const cacheReadCost  = (cacheRead  / M) * p.cached;
+    const cacheWriteCost = (cacheWrite / M) * (p.cacheWrite ?? p.cached);
+    return {
+        inputCost, outputCost, cacheReadCost, cacheWriteCost,
+        total: inputCost + outputCost + cacheReadCost + cacheWriteCost,
+    };
+}
+
+// Shallow scan of an event payload for a model-identifier string.
+// Uses depth 6 to match extractUsage() — the model field typically sits at
+// the same nesting level as usage data in OpenAI / Anthropic API responses.
+function extractModel(payload) {
+    if (!payload || typeof payload !== "object") return null;
+    const MODEL_KEYS = ["model", "modelId", "model_id", "modelName", "model_name"];
+    const search = (node, depth) => {
+        if (!node || typeof node !== "object" || depth > 6) return null;
+        for (const k of MODEL_KEYS) {
+            if (k in node && typeof node[k] === "string" && node[k].length >= 3) return node[k];
+        }
+        if (Array.isArray(node)) {
+            for (const v of node) { const r = search(v, depth + 1); if (r) return r; }
+        } else {
+            for (const v of Object.values(node)) {
+                if (v && typeof v === "object") { const r = search(v, depth + 1); if (r) return r; }
+            }
+        }
+        return null;
+    };
+    return search(payload, 0);
+}
 
 function safeAbort(reason) {
     if (!session || typeof session.abort !== "function") return;
@@ -124,6 +203,7 @@ function snapshot() {
         totalInput: state.totalInput,
         totalOutput: state.totalOutput,
         totalCached: state.totalCached,
+        totalCost: state.totalCost,
         perAgent: state.perAgent,
         totalLocalInput: state.totalLocalInput,
         totalLocalOutput: state.totalLocalOutput,
@@ -163,12 +243,12 @@ function currentAgent() {
     return { name: "Coordinator", role: "Squad" };
 }
 
-function addTokens({ input = 0, output = 0, cached = 0, agent, role, source }) {
+function addTokens({ input = 0, output = 0, cached = 0, cacheRead = 0, cacheWrite = 0, agent, role, source, model }) {
     if (!input && !output && !cached) return;
     const a = agent || currentAgent().name;
     const r = role || currentAgent().role || "";
     if (!state.perAgent[a]) {
-        state.perAgent[a] = { input: 0, output: 0, cached: 0, role: r, samples: 0 };
+        state.perAgent[a] = { input: 0, output: 0, cached: 0, role: r, samples: 0, cost: 0, models: {} };
     }
     if (r && !state.perAgent[a].role) state.perAgent[a].role = r;
     state.perAgent[a].input += input;
@@ -176,19 +256,47 @@ function addTokens({ input = 0, output = 0, cached = 0, agent, role, source }) {
     state.perAgent[a].cached += cached;
     state.perAgent[a].samples += 1;
 
+    // Compute cost for this event using the event's model.
+    // cacheRead/cacheWrite are used separately so Anthropic write pricing is correct.
+    // Use split values if extractUsage provided them; otherwise fall back to combined.
+    const hasSplit = cacheRead > 0 || cacheWrite > 0;
+    const cr = hasSplit ? cacheRead  : cached;
+    const cw = hasSplit ? cacheWrite : 0;
+    const cost = computeCost(model, input, output, cr, cw);
+    const eventCost = cost ? cost.total : 0;
+    if (cost) {
+        state.perAgent[a].cost += eventCost;
+        state.totalCost += eventCost;
+    }
+
+    // Accumulate per-model stats within this agent.
+    // Unknown/undetected model uses "" as the key so it still gets its own row.
+    const mk = model || "";
+    if (!state.perAgent[a].models[mk]) {
+        state.perAgent[a].models[mk] = { input: 0, output: 0, cached: 0, cost: 0, priced: false };
+    }
+    const ms = state.perAgent[a].models[mk];
+    ms.input  += input;
+    ms.output += output;
+    ms.cached += cached;
+    ms.cost   += eventCost;
+    if (cost) ms.priced = true;
+
     state.totalInput += input;
     state.totalOutput += output;
     state.totalCached += cached;
 
+    const costNote = cost ? ` · ~$${eventCost.toFixed(6)}` : "";
     state.events.push({
         ts: Date.now(),
         level: "tokens",
         type: "tokens",
         agent: a,
         role: r,
-        input, output, cached,
+        model: model || "",
+        input, output, cached, cost: eventCost || null,
         source: source || "",
-        message: `+${input} in · +${output} out · +${cached} cached`,
+        message: `+${input} in · +${output} out · +${cached} cached${costNote}`,
     });
     if (state.events.length > 250) state.events.shift();
 
@@ -216,11 +324,15 @@ function addTokens({ input = 0, output = 0, cached = 0, agent, role, source }) {
 //   - Anthropic-style: input_tokens / output_tokens / cache_read_input_tokens /
 //                      cache_creation_input_tokens
 //   - SDK telemetry:  usage_input_tokens / usage_output_tokens
-// We accept any of them and map to {input, output, cached}.
+// We accept any of them and map to {input, output, cached, cacheRead, cacheWrite}.
+// cacheRead and cacheWrite are split out so cost calculations can apply the
+// correct per-provider rate (Anthropic charges more for writes than reads).
+// The combined `cached` field (= cacheRead + cacheWrite) is retained for
+// backward-compatible budget enforcement.
 // ---------------------------------------------------------------------------
 function extractUsage(payload) {
     if (!payload || typeof payload !== "object") return null;
-    let input = 0, output = 0, cached = 0, found = false;
+    let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, found = false;
 
     const visit = (node, depth) => {
         if (!node || typeof node !== "object" || depth > 6) return;
@@ -228,13 +340,13 @@ function extractUsage(payload) {
         const numeric = (v) => (typeof v === "number" && Number.isFinite(v)) ? v : 0;
         const inKeys     = ["input_tokens", "prompt_tokens", "usage_input_tokens", "inputTokens", "promptTokens"];
         const outKeys    = ["output_tokens", "completion_tokens", "usage_output_tokens", "outputTokens", "completionTokens"];
-        const cacheReadKeys = ["cache_read_input_tokens", "cached_tokens", "cacheReadInputTokens", "cacheReadTokens", "cache_read_tokens"];
+        const cacheReadKeys   = ["cache_read_input_tokens", "cached_tokens", "cacheReadInputTokens", "cacheReadTokens", "cache_read_tokens"];
         const cacheCreateKeys = ["cache_creation_input_tokens", "cacheCreationInputTokens", "cache_creation_tokens"];
 
-        for (const k of inKeys)     { if (k in node) { input  += numeric(node[k]); found = true; } }
-        for (const k of outKeys)    { if (k in node) { output += numeric(node[k]); found = true; } }
-        for (const k of cacheReadKeys)   { if (k in node) { cached += numeric(node[k]); found = true; } }
-        for (const k of cacheCreateKeys) { if (k in node) { cached += numeric(node[k]); found = true; } }
+        for (const k of inKeys)          { if (k in node) { input      += numeric(node[k]); found = true; } }
+        for (const k of outKeys)         { if (k in node) { output     += numeric(node[k]); found = true; } }
+        for (const k of cacheReadKeys)   { if (k in node) { cacheRead  += numeric(node[k]); found = true; } }
+        for (const k of cacheCreateKeys) { if (k in node) { cacheWrite += numeric(node[k]); found = true; } }
 
         // Recurse into nested objects/arrays.
         if (Array.isArray(node)) {
@@ -248,7 +360,7 @@ function extractUsage(payload) {
     };
     visit(payload, 0);
     if (!found) return null;
-    return { input, output, cached };
+    return { input, output, cached: cacheRead + cacheWrite, cacheRead, cacheWrite };
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +601,7 @@ function startServer() {
             state.totalInput = 0;
             state.totalOutput = 0;
             state.totalCached = 0;
+            state.totalCost = 0;
             state.perAgent = {};
             state.totalLocalInput = 0;
             state.totalLocalOutput = 0;
@@ -728,6 +841,7 @@ session.on((event) => {
 
         // Usage extraction.
         const usage = extractUsage(data);
+        const model = extractModel(data);
         if (usage) {
             // Many SDKs emit BOTH a dedicated `*.usage` event (with the full
             // input/output/cached breakdown) AND another event such as
@@ -761,10 +875,13 @@ session.on((event) => {
                 arr.slice(-2500).forEach((k) => seenUsageKeys.add(k));
             }
             addTokens({
-                input: usage.input || 0,
-                output: usage.output || 0,
-                cached: usage.cached || 0,
+                input:      usage.input      || 0,
+                output:     usage.output     || 0,
+                cached:     usage.cached     || 0,
+                cacheRead:  usage.cacheRead  || 0,
+                cacheWrite: usage.cacheWrite || 0,
                 source: t,
+                model: model || undefined,
             });
         }
     } catch {}
@@ -783,7 +900,10 @@ function idxToParent(toolCallId) {
 session.on("assistant.turn_start", () => {
     if (!state.active || state.blocked) return;
     if (!state.perAgent["Coordinator"]) {
-        state.perAgent["Coordinator"] = { input: 0, output: 0, cached: 0, role: "Squad", samples: 0 };
+        state.perAgent["Coordinator"] = {
+            input: 0, output: 0, cached: 0, role: "Squad", samples: 0,
+            cost: 0, models: {},
+        };
         pushUpdate();
     }
 });
@@ -1066,6 +1186,8 @@ const DASHBOARD_HTML = `<!doctype html>
   tbody tr:last-child td { border-bottom: none; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   td.empty-cell { text-align: center; color: var(--fgColor-muted); font-style: italic; padding: 18px 0; }
+  tr.agent-group-start td { border-top: 2px solid var(--borderColor-default); }
+  tr.agent-group-start:first-child td { border-top: none; }
 </style>
 </head>
 <body>
@@ -1160,6 +1282,11 @@ const DASHBOARD_HTML = `<!doctype html>
           <strong id="local-count" style="color:#3fb950">0</strong> local inference calls
           <span class="muted">(free, off-budget)</span>
         </p>
+        <p style="margin: 6px 0 0; font-size: 13px;">
+          Estimated session cost:
+          <strong id="total-cost" style="color:var(--attention-fg)">$0.00</strong>
+          <span id="total-cost-note" class="muted" style="font-size:11px"></span>
+        </p>
 
         <div class="actions">
           <button class="secondary" id="reset" aria-label="Reset token counters to zero">Reset counters</button>
@@ -1182,13 +1309,15 @@ const DASHBOARD_HTML = `<!doctype html>
       <thead><tr>
         <th scope="col">Agent</th>
         <th scope="col">Role</th>
+        <th scope="col">Model</th>
         <th scope="col" class="num">Input</th>
         <th scope="col" class="num">Output</th>
         <th scope="col" class="num">Cached</th>
         <th scope="col" class="num">Total</th>
+        <th scope="col" class="num">Est. Cost</th>
       </tr></thead>
       <tbody id="agent-rows">
-        <tr><td colspan="6" class="empty-cell">No tokens consumed yet.</td></tr>
+        <tr><td colspan="8" class="empty-cell">No tokens consumed yet.</td></tr>
       </tbody>
     </table>
 
@@ -1212,6 +1341,14 @@ let chart = null;
 async function postJSON(url, body) {
   const r = await fetch(url, { method: "POST", headers: {"content-type":"application/json"}, body: JSON.stringify(body || {}) });
   return r.json().catch(() => ({}));
+}
+
+function fmtCost(c) {
+  if (!c || c === 0) return "$0.00";
+  if (c < 0.0001) return "$" + c.toFixed(8);
+  if (c < 0.01)   return "$" + c.toFixed(6);
+  if (c < 1)      return "$" + c.toFixed(4);
+  return "$" + c.toFixed(2);
 }
 
 document.getElementById("limit-set").onclick = async () => {
@@ -1292,6 +1429,15 @@ function render(s) {
 
   document.getElementById("blocked-banner").classList.toggle("hidden", !s.blocked);
   document.getElementById("local-count").textContent = (s.localRequests || 0).toLocaleString();
+
+  // Total cost display.
+  const totalCost = s.totalCost || 0;
+  document.getElementById("total-cost").textContent = fmtCost(totalCost);
+  const hasUnpriced = Object.values(s.perAgent || {}).some(v =>
+    Object.values(v.models || {}).some(ms => !ms.priced && ((ms.input || 0) + (ms.output || 0) + (ms.cached || 0) > 0))
+  );
+  const noteEl = document.getElementById("total-cost-note");
+  if (noteEl) noteEl.textContent = hasUnpriced ? " · some tokens unpriced (model unknown)" : "";
 
   // Per-agent doughnut by total tokens.
   // Premium (paid) agents use the existing palette; local-inference agents
@@ -1374,25 +1520,60 @@ function render(s) {
     chart.update("none");
   }
 
-  const premiumRows = premiumEntries.map(([name, v, total]) => {
-    return "<tr><td>" + name + "</td><td>" + (v.role || "") + "</td>" +
-           "<td class=num>" + fmt(v.input) + "</td>" +
-           "<td class=num>" + fmt(v.output) + "</td>" +
-           "<td class=num>" + fmt(v.cached) + "</td>" +
-           "<td class=num><strong>" + fmt(total) + "</strong></td></tr>";
-  }).join("");
+  // Per-agent table — one row per agent-model pair, sorted agent name → model name.
+  // Agent name and role are shown only on the first row for that agent.
+  const premiumRows = premiumEntries
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .flatMap(([name, v]) => {
+      const models = v.models || {};
+      const modelKeys = Object.keys(models).sort((a, b) => a.localeCompare(b));
+      // If no token events yet (turn_start only) emit a placeholder row.
+      if (modelKeys.length === 0) {
+        return ["<tr class='agent-group-start'>" +
+          "<td>" + esc(name) + "</td><td>" + esc(v.role || "") + "</td>" +
+          "<td><span class='muted'>—</span></td>" +
+          "<td class=num>—</td><td class=num>—</td><td class=num>—</td>" +
+          "<td class=num>—</td><td class=num>—</td></tr>"];
+      }
+      return modelKeys.map((mk, idx) => {
+        const ms = models[mk];
+        const mTotal = (ms.input || 0) + (ms.output || 0) + (ms.cached || 0);
+        const modelCell = mk
+          ? "<span title='" + esc(mk) + "'>" + esc(mk) + "</span>"
+          : "<span class='muted' title='Model not reported by SDK'>unknown</span>";
+        const costCell = ms.priced
+          ? fmtCost(ms.cost)
+          : (mk ? "<span class='muted' title='Model not in pricing table'>—?</span>"
+                : "<span class='muted' title='Model unknown'>—?</span>");
+        const groupClass = idx === 0 ? " class='agent-group-start'" : "";
+        // Only show agent name + role on the first model row for this agent.
+        const agentCell = idx === 0 ? esc(name)          : "";
+        const roleCell  = idx === 0 ? esc(v.role || "")  : "";
+        return "<tr" + groupClass + ">" +
+          "<td>" + agentCell + "</td>" +
+          "<td>" + roleCell  + "</td>" +
+          "<td>" + modelCell + "</td>" +
+          "<td class=num>" + fmt(ms.input)  + "</td>" +
+          "<td class=num>" + fmt(ms.output) + "</td>" +
+          "<td class=num>" + fmt(ms.cached) + "</td>" +
+          "<td class=num><strong>" + fmt(mTotal) + "</strong></td>" +
+          "<td class=num>" + costCell + "</td></tr>";
+      });
+    }).join("");
   const localRows = localEntries.map(([name, v, total]) => {
     const role = (v.role || "Local Inference") + (v.model ? " · " + v.model : "");
-    return "<tr><td>" + esc(name) + " <span class='free-tag'>local</span></td>" +
+    return "<tr class='agent-group-start'><td>" + esc(name) + " <span class='free-tag'>local</span></td>" +
            "<td>" + esc(role) + "</td>" +
+           "<td><span class='muted'>—</span></td>" +
            "<td class=num>" + fmt(v.input)  + "</td>" +
            "<td class=num>" + fmt(v.output) + "</td>" +
            "<td class=num>" + fmt(v.cached) + "</td>" +
-           "<td class=num><strong>" + fmt(total) + "</strong> <span class='free-tag'>free</span></td></tr>";
+           "<td class=num><strong>" + fmt(total) + "</strong> <span class='free-tag'>free</span></td>" +
+           "<td class=num><span class='free-tag'>free</span></td></tr>";
   }).join("");
   const rows = premiumRows + localRows;
   document.getElementById("agent-rows").innerHTML = rows ||
-    "<tr><td colspan=6 class=empty-cell>No tokens consumed yet.</td></tr>";
+    "<tr><td colspan=8 class=empty-cell>No tokens consumed yet.</td></tr>";
 
   const fmtTs = (ts) => {
     const d = new Date(ts); const pad = (n) => String(n).padStart(2, "0");

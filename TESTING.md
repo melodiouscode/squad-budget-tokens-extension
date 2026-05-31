@@ -131,7 +131,35 @@ curl http://127.0.0.1:51954/
 
 Repeat the test using **Max input tokens** and **Max cached tokens** independently — each budget should be enforceable on its own.
 
-### 8. Local-Inference Channel Test (optional)
+### 8. Cost Tracking Test
+
+**Setup:** In a Squad workspace with the dashboard active, run a few prompts so token usage is generated.
+
+**Expected:**
+- The **Per-agent breakdown** table shows a **Model** column populated with the model ID returned by the SDK (e.g. `claude-sonnet-4.6`, `gpt-4.1`).
+- The **Est. Cost** column shows a USD value (e.g. `$0.0042`) for agents whose model is in the pricing table.
+- The **Estimated session cost** total updates in real time as tokens accumulate.
+- The **Recent activity** log includes a `~$0.000NNN` annotation on each token event.
+- If multiple models are used within a single agent, the table expands to **one row per agent-model pair**, each with its own token counts and cost.
+
+**Verify cost accuracy (spot check):**
+
+1. Note the token counts for one agent row: input `I`, output `O`, cached `C`, model `M`.
+2. Look up model `M` in the [GitHub Copilot pricing table](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing).
+3. Compute expected cost: `(I/1_000_000 × input_rate) + (O/1_000_000 × output_rate) + (C/1_000_000 × cached_rate)`.
+4. Confirm the dashboard value matches to within floating-point rounding.
+
+**Edge: unknown model**
+
+Temporarily add a `console.error(JSON.stringify(event?.data))` in the wildcard listener just before the `extractUsage` call, restart, and inspect what `model` field the SDK emits. If the field is absent or the model ID doesn't match any entry in `MODEL_PRICING_TABLE`, the cost cell should show `—?` (not `$0.00`).
+
+**Edge: counter reset**
+
+Click **Reset counters** in the dashboard.
+
+**Expected:** `Estimated session cost` resets to `$0.00`; all agent rows are cleared.
+
+### 9. Local-Inference Channel Test (optional)
 
 **Setup:** In a Squad workspace where an agent calls a local inference endpoint on `127.0.0.1` (e.g. Foundry Local via the `obrien` charter pattern).
 
@@ -139,6 +167,7 @@ Repeat the test using **Max input tokens** and **Max cached tokens** independent
 - Local-inference tokens appear in the per-agent breakdown tagged `LOCAL/FREE`
 - Local-inference tokens **do not** decrement the premium input/output/cached budgets
 - The session is never aborted because of local-inference token usage
+- The **Est. Cost** column for local rows shows the `free` tag, not a dollar amount
 
 ---
 
@@ -157,7 +186,11 @@ Repeat the test using **Max input tokens** and **Max cached tokens** independent
 | **User closes browser dashboard** | Extension continues running; opening `http://127.0.0.1:51954/` manually re-displays it |
 | **Multiple Copilot CLI sessions in Squad workspace** | Only first session binds port 51954; subsequent sessions fail gracefully (log warning, no dashboard) |
 | **Network/firewall blocks 127.0.0.1** | Extension logs error; continues without dashboard (does not block Copilot CLI from working) |
-| **Provider reports tokens under non-standard field names** | Extension recognises both OpenAI (`prompt_tokens` / `completion_tokens`) and Anthropic (`input_tokens` / `output_tokens` / `cache_read_input_tokens`) shapes; only counts `*.usage` SDK events to avoid double-counting |
+| **Provider reports tokens under non-standard field names** | Extension recognises both OpenAI (`prompt_tokens` / `completion_tokens`) and Anthropic (`input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`) shapes; only counts `*.usage` SDK events to avoid double-counting |
+| **SDK does not emit a `model` field in usage events** | Token counts are tracked normally; cost cells show `—?`; session cost total remains `$0.00`; no errors |
+| **Agent uses multiple models in one session** | Per-agent table expands to one row per model; each row shows its own token counts and cost; agent name appears only on the first row |
+| **Model ID from SDK does not match any pricing table entry** | Tokens tracked normally; cost cell shows `—?` with tooltip "Model not in pricing table"; does not affect budget enforcement |
+| **Anthropic model with heavy cache writes** | `cache_creation_input_tokens` are priced at the write rate (e.g. `$3.75/M` for Sonnet 4.x), not the cheaper read rate (`$0.30/M`) |
 
 ---
 
